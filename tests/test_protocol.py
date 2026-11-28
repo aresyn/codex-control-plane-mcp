@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from codex_control_plane_mcp import __version__
 from tests.helpers import *
 
 
@@ -491,6 +492,106 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual("codex_submit_task", listed["recommendedPrimaryWriteTool"])
         self.assertIn("codexMcpGuide", listed)
         self.assertEqual(_tool_surface_hash(), listed["codexMcpGuide"]["toolSurfaceHash"])
+
+    def test_initialize_includes_client_instructions_from_env_file(self) -> None:
+        from unittest import mock
+
+        server = StdioMcpServer.__new__(StdioMcpServer)
+        server.service = FakeToolService({"ok": True})
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "instructions.md"
+            path.write_text("  Always poll codex_get_operation_status.\n\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CODEX_MCP_INSTRUCTIONS_FILE": str(path)}):
+                initialized = asyncio.run(server._handle_request("initialize", {}))
+
+        self.assertEqual("Always poll codex_get_operation_status.", initialized["instructions"])
+        self.assertEqual("codex-control-plane-mcp", initialized["serverInfo"]["name"])
+
+    def test_initialize_omits_instructions_when_file_missing_or_empty(self) -> None:
+        from unittest import mock
+
+        server = StdioMcpServer.__new__(StdioMcpServer)
+        server.service = FakeToolService({"ok": True})
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.md"
+            empty = Path(tmp) / "empty.md"
+            empty.write_text("   \n", encoding="utf-8")
+            for path in (missing, empty):
+                with mock.patch.dict(os.environ, {"CODEX_MCP_INSTRUCTIONS_FILE": str(path)}):
+                    initialized = asyncio.run(server._handle_request("initialize", {}))
+                self.assertNotIn("instructions", initialized)
+
+    def test_initialize_reads_default_instructions_path_under_home(self) -> None:
+        from unittest import mock
+
+        server = StdioMcpServer.__new__(StdioMcpServer)
+        server.service = FakeToolService({"ok": True})
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".codex-control-plane").mkdir()
+            (home / ".codex-control-plane" / "instructions.md").write_text("Default rules.", encoding="utf-8")
+            env = {key: value for key, value in os.environ.items() if key != "CODEX_MCP_INSTRUCTIONS_FILE"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(Path, "home", return_value=home):
+                initialized = asyncio.run(server._handle_request("initialize", {}))
+
+        self.assertEqual("Default rules.", initialized["instructions"])
+
+    def test_stdio_initialize_omits_instructions_when_file_is_not_utf8(self) -> None:
+        protocol_version = "2025-01-10"
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": protocol_version},
+        }
+        expected_response = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": "codex-control-plane-mcp",
+                    "version": __version__,
+                },
+            },
+        }
+        instructions_variable = "CODEX_MCP_INSTRUCTIONS_FILE"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "CODEX_MCP_STATE_DB": str(root / "state.sqlite3"),
+                "CODEX_CONTROL_PLANE_MCP_LOG": str(root / "server.log"),
+                "CODEX_PROJECTS_ROOT": tmp,
+                "CODEX_ALLOWED_ROOTS": tmp,
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop(instructions_variable, None)
+            paths = {
+                "default": root / ".codex-control-plane" / "instructions.md",
+                "environment": root / "custom-instructions.md",
+            }
+            for source, path in paths.items():
+                with self.subTest(source=source):
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(b"valid prefix\n\xff")
+                    if source == "environment":
+                        env[instructions_variable] = str(path)
+                    process = subprocess.run(
+                        [sys.executable, "-m", "codex_control_plane_mcp.server"],
+                        cwd=Path(__file__).resolve().parents[1],
+                        env=env,
+                        input=json.dumps(request) + "\n",
+                        capture_output=True,
+                        encoding="utf-8",
+                        timeout=10,
+                        check=True,
+                    )
+                    path.unlink()
+                    self.assertEqual(expected_response, json.loads(process.stdout))
 
     def test_stdio_subprocess_outputs_only_jsonrpc_frames(self) -> None:
         with TemporaryDirectory() as tmp:
