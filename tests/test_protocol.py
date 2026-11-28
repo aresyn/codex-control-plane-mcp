@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from codex_control_plane_mcp import __version__
 from tests.helpers import *
 
 
@@ -534,6 +535,63 @@ class McpDefinitionTests(unittest.TestCase):
                 initialized = asyncio.run(server._handle_request("initialize", {}))
 
         self.assertEqual("Default rules.", initialized["instructions"])
+
+    def test_stdio_initialize_omits_instructions_when_file_is_not_utf8(self) -> None:
+        protocol_version = "2025-01-10"
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": protocol_version},
+        }
+        expected_response = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": "codex-control-plane-mcp",
+                    "version": __version__,
+                },
+            },
+        }
+        instructions_variable = "CODEX_MCP_INSTRUCTIONS_FILE"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                **os.environ,
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "CODEX_MCP_STATE_DB": str(root / "state.sqlite3"),
+                "CODEX_CONTROL_PLANE_MCP_LOG": str(root / "server.log"),
+                "CODEX_PROJECTS_ROOT": tmp,
+                "CODEX_ALLOWED_ROOTS": tmp,
+                "PYTHONIOENCODING": "utf-8",
+            }
+            env.pop(instructions_variable, None)
+            paths = {
+                "default": root / ".codex-control-plane" / "instructions.md",
+                "environment": root / "custom-instructions.md",
+            }
+            for source, path in paths.items():
+                with self.subTest(source=source):
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(b"valid prefix\n\xff")
+                    if source == "environment":
+                        env[instructions_variable] = str(path)
+                    process = subprocess.run(
+                        [sys.executable, "-m", "codex_control_plane_mcp.server"],
+                        cwd=Path(__file__).resolve().parents[1],
+                        env=env,
+                        input=json.dumps(request) + "\n",
+                        capture_output=True,
+                        encoding="utf-8",
+                        timeout=10,
+                        check=True,
+                    )
+                    path.unlink()
+                    self.assertEqual(expected_response, json.loads(process.stdout))
 
     def test_stdio_subprocess_outputs_only_jsonrpc_frames(self) -> None:
         with TemporaryDirectory() as tmp:

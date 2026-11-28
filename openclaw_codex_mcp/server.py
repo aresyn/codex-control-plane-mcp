@@ -31,7 +31,7 @@ def _load_client_instructions() -> str:
     )
     try:
         return Path(path).read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
 
 
